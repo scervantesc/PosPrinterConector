@@ -28,6 +28,7 @@ Copy-Item -Path $escposJar -Destination $depCopyJar -Force
 & $javac -cp $depCopyJar -d build Main.java
 if ($LASTEXITCODE -ne 0) { throw "Error compilando Main.java." }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'web') -Destination $buildRoot -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ticket-templates') -Destination $buildRoot -Recurse -Force
 Push-Location build
 & $jar xf ".\deps\escpos-coffee.jar"
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Error extrayendo dependencia." }

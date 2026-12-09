@@ -26,8 +26,13 @@ import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -40,7 +45,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.print.Doc;
 import javax.print.DocFlavor;
 import javax.print.DocPrintJob;
@@ -66,6 +74,10 @@ public class Main {
     private static final Path APP_DATA_DIR = resolveAppDataDir();
     private static final Path SELECTED_PRINTER_FILE = APP_DATA_DIR.resolve("selected-printer.txt");
     private static final Path SETTINGS_FILE = APP_DATA_DIR.resolve("settings.properties");
+    private static final Path TICKET_TEMPLATE_DIR = APP_DATA_DIR.resolve("ticket-templates");
+    private static final List<String> BUILT_IN_TICKET_TEMPLATES = List.of("nota_venta", "factura");
+    private static final Pattern TICKET_TEMPLATE_NAME = Pattern.compile("^[a-z0-9_-]{1,40}$");
+    private static final int MAX_TEMPLATE_BYTES = 256 * 1024;
     private static final AtomicReference<String> selectedPrinter = new AtomicReference<>(loadSelectedPrinter());
     private static final AtomicReference<Settings> settingsRef = new AtomicReference<>(loadSettings());
     private static HttpServer server;
@@ -115,6 +127,9 @@ public class Main {
         server.createContext("/label/brother", new BrotherLabelHandler());
         server.createContext("/printer/config", new TicketConfigHandler());
         server.createContext("/printer/logo", new LogoHandler());
+        server.createContext("/printer/templates", new TicketTemplateListHandler());
+        server.createContext("/printer/template", new TicketTemplateHandler());
+        server.createContext("/printer/template/preview", new TicketTemplatePreviewHandler());
         server.createContext("/printer", new PrintTicketHandler());
         server.setExecutor(null);
         server.start();
@@ -873,6 +888,10 @@ finally {
     }
 
     private static byte[] buildEscPosBytes(Map<String, Object> payload) throws Exception {
+        return buildEscPosBytes(payload, null);
+    }
+
+    private static byte[] buildEscPosBytes(Map<String, Object> payload, List<String> warnings) throws Exception {
         if (payload.containsKey("rawBase64")) {
             String b64 = asString(payload.get("rawBase64"), "");
             if (!b64.isBlank()) {
@@ -881,9 +900,16 @@ finally {
         }
 
         PrintOptions options = parsePrintOptions(payload);
-        RenderPlan plan = renderByTemplate(payload, options);
-        if (plan.lines.isEmpty()) {
-            throw new IllegalArgumentException("JSON invalido para '" + options.ticketType + "'.");
+        Map<String, Object> template = selectTicketTemplate(payload, options, warnings);
+        List<TicketTemplate.Op> ops = null;
+        List<String> plainLines = null;
+        if (template != null) {
+            ops = TicketTemplate.render(template, templateData(payload), options, payload);
+        } else {
+            plainLines = plainLines(payload);
+            if (plainLines.isEmpty()) {
+                throw new IllegalArgumentException("JSON invalido para '" + options.ticketType + "'.");
+            }
         }
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -902,34 +928,17 @@ finally {
                 escpos.write(new byte[] {0x1B, 0x70, 0x00, 0x19, (byte) 0xFA}, 0, 5);
             }
 
-            boolean rendered = false;
-            if ("factura".equals(options.ticketType) && hasStructuredData(payload)) {
-                renderFacturaDirect(escpos, payload, options);
-                rendered = true;
-            } else if ("nota_venta".equals(options.ticketType) && hasStructuredData(payload)) {
-                renderNotaVentaDirect(escpos, payload, options);
-                rendered = true;
-            }
-
-            if (!rendered) {
-                String align = plan.alignOverride == null ? options.align : plan.alignOverride;
-                boolean bold = plan.boldOverride == null ? options.bold : plan.boldOverride.booleanValue();
+            if (ops != null) {
+                TicketTemplate.write(escpos, ops);
+            } else {
                 Style lineStyle = ticketStyle(options)
-                    .setJustification(toJustification(align))
-                    .setBold(bold);
-                for (String line : plan.lines) {
+                    .setJustification(toJustification(options.align))
+                    .setBold(options.bold);
+                for (String line : plainLines) {
                     for (String paragraph : line.split("\\R", -1)) {
                         if (paragraph.isBlank()) escpos.writeLF(lineStyle, "");
                         else writeWrapped(escpos, lineStyle, paragraph, options.ticketWidth);
                     }
-                }
-                if (plan.qrData != null && !plan.qrData.isBlank()) {
-                    QRCode qrCode = new QRCode()
-                        .setJustification(EscPosConst.Justification.Left_Default)
-                        .setSize(options.qrModuleSize)
-                        .setErrorCorrectionLevel(options.qrErrorLevel);
-                    escpos.write(qrCode, plan.qrData.trim());
-                    escpos.writeLF("");
                 }
             }
 
@@ -943,170 +952,618 @@ finally {
         return out.toByteArray();
     }
 
-    private static void renderNotaVentaDirect(EscPos escpos, Map<String, Object> payload, PrintOptions options) throws Exception {
-        int width = options.ticketWidth;
-        String divider = getDivider(options, width);
-
-        Map<String, Object> data = asMap(payload.get("data"));
-        if (data.isEmpty()) {
-            data = payload;
+    /** Devuelve la plantilla a usar, o null si el ticket es de texto libre (lines/text). */
+    private static Map<String, Object> selectTicketTemplate(Map<String, Object> payload, PrintOptions options, List<String> warnings) {
+        Object inline = payload.get("template");
+        if (inline instanceof Map<?, ?>) {
+            Map<String, Object> template = asMap(inline);
+            TicketTemplate.validate(template);
+            return template;
         }
-        Map<String, Object> cliente = asMap(data.get("Cliente"));
-        Map<String, Object> venta = asMap(data.get("Venta"));
-        @SuppressWarnings("unchecked")
-        List<Object> productos = (List<Object>) venta.getOrDefault("Productos", List.of());
-
-        Style normalLeft = ticketStyle(options).setJustification(EscPosConst.Justification.Left_Default).setBold(false);
-        Style boldLeft = ticketStyle(options).setJustification(EscPosConst.Justification.Left_Default).setBold(true);
-        Style boldCenter = ticketStyle(options).setJustification(EscPosConst.Justification.Center).setBold(true);
-        writeCompanyHeader(escpos, asString(data.get("Empresa"), ""), width, payload);
-        writeWrapped(escpos, normalLeft, asString(data.get("Razon_Social"), ""), width);
-        writeWrapped(escpos, normalLeft, "RFC: " + asString(data.get("Rfc"), ""), width);
-        writeWrapped(escpos, normalLeft, asString(data.get("Direccion"), ""), width);
-        writeWrapped(escpos, normalLeft, "TEL: " + asString(data.get("Telefono"), ""), width);
-        writeWrapped(escpos, normalLeft, divider, width);
-
-        writeWrapped(escpos, normalLeft, "Folio: " + asString(venta.get("Serie"), "") + "-" + asString(venta.get("Folio"), ""), width);
-        writeWrapped(escpos, normalLeft, "Fecha: " + asString(venta.get("Fecha"), ""), width);
-        writeWrapped(escpos, normalLeft, "Cliente: " + asString(cliente.get("Nombre"), ""), width);
-        writeWrapped(escpos, normalLeft, "RFC: " + asString(cliente.get("Rfc"), ""), width);
-        writeWrapped(escpos, normalLeft, divider, width);
-        writeWrapped(escpos, boldLeft, "Cant / Clave / Descripcion / P.Unit / Importe", width);
-        writeWrapped(escpos, normalLeft, divider, width);
-
-        for (Object obj : productos) {
-            Map<String, Object> p = asMap(obj);
-            String cantidad = asString(p.get("Cantidad"), "1");
-            String clave = asString(p.get("Clave"), "");
-            String nombre = asString(p.get("Nombre"), "");
-            String precio = asString(p.get("Precio"), "0.00");
-            String importe = asString(p.get("Importe"), "0.00");
-            if (nombre.isBlank()) {
-                nombre = clave;
+        String name = asString(payload.get("templateName"), "").trim().toLowerCase(Locale.ROOT);
+        if (!name.isBlank()) {
+            Map<String, Object> template = loadTicketTemplate(name, warnings);
+            if (template == null) {
+                throw new IllegalArgumentException("No existe la plantilla de ticket: " + name);
             }
-            writeProductText(escpos, normalLeft, cantidad + " x " + nombre, width);
-            // if (!clave.isBlank() && !clave.equals(nombre)) {
-            //     writeWrapped(escpos, normalLeft, "Clave: " + clave, width);
-            // }
-            writeWrapped(escpos, normalLeft, twoCol("$" + precio, "$" + importe, width), width);
-            writeWrapped(escpos, normalLeft, repeat(".", width), width);
+            return template;
         }
-
-        writeWrapped(escpos, normalLeft, divider, width);
-        writeWrapped(escpos, normalLeft, twoCol("Subtotal", asString(venta.get("SubTotal"), "0.00"), width), width);
-        writeWrapped(escpos, normalLeft, twoCol("Descuento", asString(venta.get("Descuento"), "0.00"), width), width);
-        writeWrapped(escpos, normalLeft, twoCol("Impuestos", asString(venta.get("Impuestos"), "0.00"), width), width);
-        writeWrapped(escpos, boldLeft, twoCol("Total", asString(venta.get("Total"), "0.00"), width), width);
-        writeWrapped(escpos, normalLeft, twoCol("Cambio", asString(venta.get("Cambio"), "0.00"), width), width);
-        writeWrapped(escpos, normalLeft, divider, width);
-        writeWrapped(escpos, normalLeft, asString(venta.get("CantLetra"), ""), width);
-        writeWrapped(escpos, normalLeft, divider, width);
-        writeWrapped(escpos, normalLeft, asString(venta.get("TkFooter"), ""), width);
-        writeWrapped(escpos, normalLeft, asString(venta.get("SitioWeb"), ""), width);
-        escpos.write("");
-        //BarCode barcode = new BarCode();
-        // escpos.write(barcode, asString(venta.get("Serie"), "") + asString(venta.get("Folio"), ""));
-        writeWrapped(escpos, boldCenter, "", width);
-        escpos.feed(2);
+        if ("nota_venta".equals(options.ticketType) && !hasStructuredData(payload)) {
+            return null;
+        }
+        return loadTicketTemplate(options.ticketType, warnings);
     }
 
-    private static void renderFacturaDirect(EscPos escpos, Map<String, Object> payload, PrintOptions options) throws Exception {
-        int width = options.ticketWidth;
-        String divider = getDivider(options, width);
-
+    private static Map<String, Object> templateData(Map<String, Object> payload) {
         Map<String, Object> data = asMap(payload.get("data"));
-        if (data.isEmpty()) {
-            data = payload;
-        }
-        Map<String, Object> cliente = asMap(data.get("Cliente"));
-        Map<String, Object> venta = asMap(data.get("Venta"));
-        @SuppressWarnings("unchecked")
-        List<Object> productos = (List<Object>) venta.getOrDefault("Productos", List.of());
+        return data.isEmpty() ? asMap(payload) : data;
+    }
 
-        Style normalLeft = ticketStyle(options).setJustification(EscPosConst.Justification.Left_Default).setBold(false);
-        Style boldLeft = ticketStyle(options).setJustification(EscPosConst.Justification.Left_Default).setBold(true);
-        Style center = ticketStyle(options).setJustification(EscPosConst.Justification.Center).setBold(false);
-        Style small = ticketStyle(options).setJustification(EscPosConst.Justification.Left_Default).setBold(false);
-        // Style boldCenter = ticketStyle(options).setJustification(EscPosConst.Justification.Center).setBold(true);
-        String empresa = asString(data.get("Empresa"), "");
-        if (!empresa.isBlank()) {
-            writeCompanyHeader(escpos, empresa, width, payload);
-        }
-        String razon = asString(data.get("Razon_Social"), "");
-        if (!razon.isBlank()) {
-            writeWrapped(escpos, center, razon, width);
-        }
-        String rfc = asString(data.get("Rfc"), "");
-        if (!rfc.isBlank()) {
-            writeWrapped(escpos, center, "R.F.C: " + rfc, width);
-        }
-        String direccion = asString(data.get("Direccion"), "");
-        if (!direccion.isBlank()) {
-            writeWrapped(escpos, center, direccion, width);
-        }
-        String telefono = asString(data.get("Telefono"), "");
-        if (!telefono.isBlank()) {
-            writeWrapped(escpos, center, "Telefono: " + telefono, width);
-        }
-        String regimen = asString(data.get("Reg_Fiscal"), "");
-        if (!regimen.isBlank()) {
-            writeWrapped(escpos, center, "Regimen Fiscal: " + regimen, width);
-        }
-        writeWrapped(escpos, normalLeft, divider, width);
+    private static boolean isValidTicketTemplateName(String name) {
+        return name != null && TICKET_TEMPLATE_NAME.matcher(name).matches();
+    }
 
-        writeWrapped(escpos, normalLeft, "Cliente: " + asString(cliente.get("Nombre"), ""), width);
-        writeWrapped(escpos, normalLeft, "RFC: " + asString(cliente.get("Rfc"), ""), width);
-        writeWrapped(escpos, normalLeft, "Regimen Fiscal: " + asString(cliente.get("Reg_Fiscal"), ""), width);
-        writeWrapped(escpos, normalLeft, "CP: " + asString(cliente.get("CP"), ""), width);
-        writeWrapped(escpos, normalLeft, divider, width);
+    private static void requireTicketTemplateName(String name) {
+        if (!isValidTicketTemplateName(name)) {
+            throw new IllegalArgumentException("Nombre de plantilla invalido. Usa de 1 a 40 letras minusculas, numeros, '_' o '-'.");
+        }
+    }
 
-        writeWrapped(escpos, normalLeft, "Serie/Folio: " + asString(venta.get("Serie"), "") + "-" + asString(venta.get("Folio"), ""), width);
-        writeWrapped(escpos, normalLeft, "UUID: " + asString(venta.get("Folio Fiscal"), ""), width);
-        writeWrapped(escpos, normalLeft, "Fecha Emision: " + asString(firstPresentValue(venta, "Fecha y hora de Emision", "Fecha y hora de Emisión"), ""), width);
-        writeWrapped(escpos, normalLeft, "Fecha Certificacion: " + asString(firstPresentValue(venta, "Fecha y hora de Certificacion", "Fecha y hora de Certificación"), ""), width);
-        writeWrapped(escpos, normalLeft, "Moneda: " + asString(venta.get("Moneda"), ""), width);
-        writeWrapped(escpos, normalLeft, "Metodo de Pago: " + asString(firstPresentValue(venta, "Metodo de Pago", "Método de Pago"), ""), width);
-        writeWrapped(escpos, normalLeft, "Forma de Pago: " + asString(venta.get("Forma de Pago"), ""), width);
-        writeWrapped(escpos, normalLeft, "Uso CFDI: " + asString(venta.get("Uso CFDI"), ""), width);
-        escpos.feed(1);
-        writeWrapped(escpos, normalLeft, "Cant, / Unidad / P. Unit / Importe", width);
-        writeWrapped(escpos, normalLeft, divider, width);
-        for (Object obj : productos) {
-            Map<String, Object> p = asMap(obj);
-            String cantidad = asString(p.get("Cantidad"), "1");
-            String nombre = asString(p.get("Nombre"), "");
-            String clave = asString(p.get("Clave"), "");
-            String importe = asString(p.get("Importe"), "0.00");
-            writeProductText(escpos, normalLeft, cantidad + " x " + nombre, width);
-            writeWrapped(escpos, normalLeft, "Clave: " + clave, width);
-            writeWrapped(escpos, normalLeft, rightText(importe, width), width);
+    private static Path customTicketTemplatePath(String name) {
+        requireTicketTemplateName(name);
+        return TICKET_TEMPLATE_DIR.resolve(name + ".json");
+    }
+
+    private static String readBuiltInTicketTemplate(String name) {
+        if (!isValidTicketTemplateName(name)) {
+            return null;
+        }
+        try (InputStream resource = Main.class.getResourceAsStream("/ticket-templates/" + name + ".json")) {
+            if (resource != null) {
+                return new String(resource.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            Path local = Paths.get("ticket-templates", name + ".json");
+            return Files.isRegularFile(local) ? Files.readString(local, StandardCharsets.UTF_8) : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String readCustomTicketTemplate(String name) {
+        Path path = customTicketTemplatePath(name);
+        try {
+            return Files.isRegularFile(path) ? Files.readString(path, StandardCharsets.UTF_8) : null;
+        } catch (IOException e) {
+            throw new IllegalStateException("No se pudo leer la plantilla " + path + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static boolean ticketTemplateExists(String name) {
+        return isValidTicketTemplateName(name)
+            && (Files.isRegularFile(TICKET_TEMPLATE_DIR.resolve(name + ".json")) || readBuiltInTicketTemplate(name) != null);
+    }
+
+    private static Map<String, Object> parseTicketTemplate(String source) {
+        Object parsed = Json.parse(source);
+        if (!(parsed instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException("La plantilla debe ser un objeto JSON con 'blocks'.");
+        }
+        Map<String, Object> template = asMap(parsed);
+        TicketTemplate.validate(template);
+        return template;
+    }
+
+    /**
+     * Carga la plantilla personalizada del usuario o, si no existe o tiene errores, la incluida en la app.
+     * Si la personalizada tiene errores se agrega un aviso a warnings y se usa la original.
+     */
+    private static Map<String, Object> loadTicketTemplate(String name, List<String> warnings) {
+        requireTicketTemplateName(name);
+        String customError = null;
+        String custom = readCustomTicketTemplate(name);
+        if (custom != null) {
+            try {
+                return parseTicketTemplate(custom);
+            } catch (IllegalArgumentException e) {
+                customError = "La plantilla personalizada '" + name + "' tiene errores: " + e.getMessage();
+            }
+        }
+        String builtIn = readBuiltInTicketTemplate(name);
+        if (builtIn == null) {
+            if (customError != null) {
+                throw new IllegalArgumentException(customError);
+            }
+            return null;
+        }
+        if (customError != null) {
+            String message = customError + ". Se uso la plantilla original.";
+            System.err.println(message);
+            if (warnings != null) {
+                warnings.add(message);
+            }
+        }
+        return parseTicketTemplate(builtIn);
+    }
+
+    private static List<Map<String, Object>> listTicketTemplates() {
+        List<String> names = new ArrayList<>(BUILT_IN_TICKET_TEMPLATES);
+        if (Files.isDirectory(TICKET_TEMPLATE_DIR)) {
+            try (var stream = Files.list(TICKET_TEMPLATE_DIR)) {
+                stream.map(p -> p.getFileName().toString())
+                    .filter(f -> f.endsWith(".json"))
+                    .map(f -> f.substring(0, f.length() - 5))
+                    .filter(Main::isValidTicketTemplateName)
+                    .sorted()
+                    .forEach(n -> { if (!names.contains(n)) names.add(n); });
+            } catch (IOException ignored) {
+            }
+        }
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (String name : names) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", name);
+            item.put("builtIn", readBuiltInTicketTemplate(name) != null);
+            item.put("custom", Files.isRegularFile(TICKET_TEMPLATE_DIR.resolve(name + ".json")));
+            result.add(item);
+        }
+        return result;
+    }
+
+    private static void saveCustomTicketTemplate(String name, String source) throws IOException {
+        Path target = customTicketTemplatePath(name);
+        parseTicketTemplate(source);
+        Files.createDirectories(TICKET_TEMPLATE_DIR);
+        Path temp = Files.createTempFile(TICKET_TEMPLATE_DIR, name + "-", ".tmp");
+        try {
+            Files.writeString(temp, source, StandardCharsets.UTF_8);
+            Files.move(temp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    /**
+     * Motor de plantillas de ticket. Una plantilla es un objeto JSON con una lista "blocks";
+     * cada bloque produce renglones, avances, QR o codigos de barras. Los textos aceptan
+     * marcadores {{Ruta.Del.Campo}} con alternativas (??), literales ('texto') y filtros (| money).
+     */
+    static final class TicketTemplate {
+        private static final Pattern PLACEHOLDER = Pattern.compile("\\{\\{(.*?)\\}\\}");
+        private static final Set<String> TYPES = Set.of("header", "text", "columns", "divider", "feed", "repeat", "group", "qr", "barcode");
+        private static final Set<String> FILTERS = Set.of("upper", "lower", "trim", "money");
+        private static final Set<String> ALIGNS = Set.of("left", "center", "right");
+        private static final Map<String, BarCode.BarCodeSystem> BARCODE_SYSTEMS = Map.of(
+            "CODE128", BarCode.BarCodeSystem.CODE128,
+            "CODE93", BarCode.BarCodeSystem.CODE93_Default,
+            "CODE39", BarCode.BarCodeSystem.CODE39_B,
+            "EAN13", BarCode.BarCodeSystem.JAN13_B,
+            "EAN8", BarCode.BarCodeSystem.JAN8_B,
+            "UPCA", BarCode.BarCodeSystem.UPCA_B,
+            "ITF", BarCode.BarCodeSystem.ITF_B,
+            "CODABAR", BarCode.BarCodeSystem.CODABAR_B);
+        private static final int MAX_DEPTH = 6;
+        private static final int MAX_BLOCKS = 500;
+        private static final int MAX_OPS = 20_000;
+
+        interface Op {}
+        record Line(String text, String align, boolean bold, int size) implements Op {}
+        record Feed(int lines) implements Op {}
+        record Qr(String data, String align, int moduleSize, QRCode.QRErrorCorrectionLevel level) implements Op {}
+        record Bar(String data, String align, BarCode.BarCodeSystem system, int moduleWidth, int height, boolean hri) implements Op {}
+
+        private TicketTemplate() {
         }
 
-        writeWrapped(escpos, normalLeft, divider, width);
-        writeWrapped(escpos, normalLeft, twoCol("Subtotal",  asString(venta.get("Subtotal"), "0.00"), width), width);
-        writeWrapped(escpos, normalLeft, twoCol("Impuestos",  asString(venta.get("Impuestos"), "0.00"), width), width);
-        writeWrapped(escpos, boldLeft, twoCol("Total",  asString(venta.get("Total"), "0.00"), width), width);
-        writeWrapped(escpos, normalLeft, divider, width);
-        writeWrapped(escpos, normalLeft, asString(venta.get("CantLetra"), ""), width);
-        writeWrapped(escpos, normalLeft, divider, width);
-        writeWrapped(escpos, boldLeft, "Sello Digital del CFDI:", width);
-        writeWrapped(escpos, small, asString(venta.get("Sello Digital del CFDI"), ""), width);
-        writeWrapped(escpos, boldLeft, "Sello del SAT:", width);
-        writeWrapped(escpos, small, asString(venta.get("Sello Digital del SAT"), ""), width);
-        writeWrapped(escpos, boldLeft, "Cadena Original del Complemento de Certificación Digital del SAT:", width);
-        writeWrapped(escpos, small, asString(venta.get("COCCSAT"), ""), width);
-        escpos.feed(1);
-        String qrText = asString(firstPresentValue(venta, "Qr", "QR"), "");
-        if (!qrText.isBlank()) {
-            writeWrapped(escpos, center, "Escanea QR para validar CFDI", width);
-            escpos.feed(1);
-            QRCode qrCode = new QRCode()
-                .setJustification(EscPosConst.Justification.Center)
-                .setSize(options.qrModuleSize)
-                .setErrorCorrectionLevel(options.qrErrorLevel);
-            escpos.write(qrCode, qrText.trim());
-            escpos.writeLF("");
-            writeWrapped(escpos, small, "Este documento es una representación impresa de un CFDI 4.0", width);
+        // ---------- Validacion ----------
+
+        static void validate(Map<String, Object> template) {
+            Object blocks = template.get("blocks");
+            if (!(blocks instanceof List<?>)) {
+                throw new IllegalArgumentException("La plantilla debe tener 'blocks' como lista de bloques.");
+            }
+            int[] count = {0};
+            validateBlocks((List<?>) blocks, "", 1, count);
+        }
+
+        private static void validateBlocks(List<?> blocks, String where, int depth, int[] count) {
+            if (depth > MAX_DEPTH) {
+                throw new IllegalArgumentException(where + ": demasiados niveles anidados (maximo " + MAX_DEPTH + ").");
+            }
+            for (int i = 0; i < blocks.size(); i++) {
+                // Numeracion desde 1 para que el usuario ubique el bloque, p. ej. "Bloque 14 > bloque 2".
+                String at = (where.isEmpty() ? "Bloque " : where + " > bloque ") + (i + 1);
+                if (++count[0] > MAX_BLOCKS) {
+                    throw new IllegalArgumentException("La plantilla tiene demasiados bloques (maximo " + MAX_BLOCKS + ").");
+                }
+                if (!(blocks.get(i) instanceof Map<?, ?> raw)) {
+                    throw new IllegalArgumentException(at + ": cada bloque debe ser un objeto { \"type\": ... }.");
+                }
+                Map<String, Object> block = asMap(raw);
+                String type = asString(block.get("type"), "");
+                if (!TYPES.contains(type)) {
+                    throw new IllegalArgumentException(at + ": tipo '" + type + "' desconocido. Usa: " + String.join(", ", TYPES.stream().sorted().toList()) + ".");
+                }
+                at = at + " (" + type + ")";
+                for (String key : List.of("value", "left", "right", "if", "unless", "source", "char")) {
+                    Object value = block.get(key);
+                    if (value != null && !(value instanceof String)) {
+                        throw new IllegalArgumentException(at + ": '" + key + "' debe ser texto.");
+                    }
+                    if (value != null) {
+                        boolean bare = key.equals("if") || key.equals("unless") || key.equals("source");
+                        validateText((String) value, at + "." + key, bare);
+                    }
+                }
+                if (block.containsKey("align") && !ALIGNS.contains(asString(block.get("align"), ""))) {
+                    throw new IllegalArgumentException(at + ": 'align' debe ser left, center o right.");
+                }
+                if (block.containsKey("bold") && !(block.get("bold") instanceof Boolean)) {
+                    throw new IllegalArgumentException(at + ": 'bold' debe ser true o false.");
+                }
+                checkRange(block, "size", 1, 3, at);
+                checkRange(block, "maxLines", 1, 50, at);
+                checkRange(block, "lines", 0, 10, at);
+                checkRange(block, "spacing", 0, 3, at);
+                checkRange(block, "qrSize", 2, 10, at);
+                checkRange(block, "height", 1, 255, at);
+                checkRange(block, "barWidth", 2, 6, at);
+                switch (type) {
+                    case "text", "qr", "barcode" -> require(block, "value", at);
+                    case "columns" -> {
+                        if (block.get("left") == null && block.get("right") == null) {
+                            throw new IllegalArgumentException(at + ": requiere 'left' y/o 'right'.");
+                        }
+                    }
+                    case "repeat" -> require(block, "source", at);
+                    default -> {
+                    }
+                }
+                if (type.equals("repeat") || type.equals("group")) {
+                    if (!(block.get("blocks") instanceof List<?> children)) {
+                        throw new IllegalArgumentException(at + ": requiere 'blocks' con los bloques internos.");
+                    }
+                    validateBlocks(children, at, depth + 1, count);
+                }
+                if (block.containsKey("qrErrorLevel") && !Set.of("L", "M", "Q", "H").contains(asString(block.get("qrErrorLevel"), "").toUpperCase(Locale.ROOT))) {
+                    throw new IllegalArgumentException(at + ": 'qrErrorLevel' debe ser L, M, Q o H.");
+                }
+                if (block.containsKey("system") && !BARCODE_SYSTEMS.containsKey(asString(block.get("system"), "").toUpperCase(Locale.ROOT))) {
+                    throw new IllegalArgumentException(at + ": 'system' debe ser uno de " + String.join(", ", BARCODE_SYSTEMS.keySet().stream().sorted().toList()) + ".");
+                }
+            }
+        }
+
+        private static void require(Map<String, Object> block, String key, String at) {
+            if (asString(block.get(key), "").isEmpty()) {
+                throw new IllegalArgumentException(at + ": falta '" + key + "'.");
+            }
+        }
+
+        private static void checkRange(Map<String, Object> block, String key, int min, int max, String at) {
+            if (!block.containsKey(key)) {
+                return;
+            }
+            Object value = block.get(key);
+            if (!(value instanceof Number number) || number.doubleValue() != Math.rint(number.doubleValue())
+                || number.intValue() < min || number.intValue() > max) {
+                throw new IllegalArgumentException(at + ": '" + key + "' debe ser un entero entre " + min + " y " + max + ".");
+            }
+        }
+
+        private static void validateText(String text, String at, boolean bareExpression) {
+            if (bareExpression) {
+                validateExpression(stripBraces(text), at);
+                return;
+            }
+            Matcher m = PLACEHOLDER.matcher(text);
+            int last = 0;
+            while (m.find()) {
+                if (text.substring(last, m.start()).contains("{{")) {
+                    throw new IllegalArgumentException(at + ": marcador '{{' sin cerrar.");
+                }
+                validateExpression(m.group(1), at);
+                last = m.end();
+            }
+            if (text.substring(last).contains("{{")) {
+                throw new IllegalArgumentException(at + ": marcador '{{' sin cerrar.");
+            }
+        }
+
+        private static void validateExpression(String expression, String at) {
+            String[] parts = expression.split("\\|");
+            for (String alternative : parts[0].split("\\?\\?")) {
+                if (alternative.isBlank()) {
+                    throw new IllegalArgumentException(at + ": expresion vacia en '" + expression + "'.");
+                }
+            }
+            for (int i = 1; i < parts.length; i++) {
+                String filter = parts[i].trim();
+                if (!FILTERS.contains(filter)) {
+                    throw new IllegalArgumentException(at + ": filtro '" + filter + "' desconocido. Usa: " + String.join(", ", FILTERS.stream().sorted().toList()) + ".");
+                }
+            }
+        }
+
+        // ---------- Render ----------
+
+        static List<Op> render(Map<String, Object> template, Map<String, Object> data, PrintOptions options, Map<String, Object> payload) {
+            validate(template);
+            List<Op> ops = new ArrayList<>();
+            List<Map<String, Object>> scopes = new ArrayList<>();
+            scopes.add(data);
+            renderBlocks((List<?>) template.get("blocks"), scopes, options, payload, ops);
+            return ops;
+        }
+
+        private static void renderBlocks(List<?> blocks, List<Map<String, Object>> scopes, PrintOptions options,
+                                         Map<String, Object> payload, List<Op> ops) {
+            for (Object raw : blocks) {
+                renderBlock(asMap(raw), scopes, options, payload, ops);
+                if (ops.size() > MAX_OPS) {
+                    throw new IllegalArgumentException("El ticket genera demasiados renglones (maximo " + MAX_OPS + ").");
+                }
+            }
+        }
+
+        private static void renderBlock(Map<String, Object> block, List<Map<String, Object>> scopes, PrintOptions options,
+                                        Map<String, Object> payload, List<Op> ops) {
+            if (block.containsKey("if") && !isPresent(evaluate(stripBraces(asString(block.get("if"), "")), scopes))) {
+                return;
+            }
+            if (block.containsKey("unless") && isPresent(evaluate(stripBraces(asString(block.get("unless"), "")), scopes))) {
+                return;
+            }
+            String type = asString(block.get("type"), "");
+            int size = asInt(block.get("size"), options.fontSize);
+            int width = widthFor(size, options);
+            String align = asString(block.get("align"), "left");
+            boolean bold = asBoolean(block.get("bold"), false);
+            switch (type) {
+                case "header" -> {
+                    String text = interpolate(asString(block.get("value"), "{{Empresa}}"), scopes);
+                    if (text.isBlank()) {
+                        return;
+                    }
+                    int headerSize = asInt(block.get("size"), ticketFontSize(payload));
+                    int spacing = asInt(block.get("spacing"), asInt(payload.get("companySpacing"), settingsRef.get().companySpacing));
+                    if (spacing < 0 || spacing > 3) {
+                        throw new IllegalArgumentException("Tamano de empresa: 1 a 3; espacio: 0 a 3 lineas.");
+                    }
+                    addLines(ops, wrap(text, widthFor(headerSize, options), 0),
+                        asString(block.get("align"), "center"), asBoolean(block.get("bold"), true), headerSize);
+                    if (spacing > 0) {
+                        ops.add(new Feed(spacing));
+                    }
+                }
+                case "text" -> addLines(ops, wrap(interpolate(asString(block.get("value"), ""), scopes), width,
+                    asInt(block.get("maxLines"), 0)), align, bold, size);
+                case "columns" -> {
+                    String left = interpolate(asString(block.get("left"), ""), scopes);
+                    String right = interpolate(asString(block.get("right"), ""), scopes);
+                    addLines(ops, wrap(twoCol(left, right, width), width, 0), align, bold, size);
+                }
+                case "divider" -> {
+                    String ch = asString(block.get("char"), "");
+                    String line = ch.isEmpty() ? getDivider(options, width) : repeat(ch, width).substring(0, width);
+                    addLines(ops, wrap(line, width, 0), align, bold, size);
+                }
+                case "feed" -> {
+                    int lines = asInt(block.get("lines"), 1);
+                    if (lines > 0) {
+                        ops.add(new Feed(lines));
+                    }
+                }
+                case "group" -> renderBlocks((List<?>) block.get("blocks"), scopes, options, payload, ops);
+                case "repeat" -> {
+                    Object source = evaluate(stripBraces(asString(block.get("source"), "")), scopes);
+                    if (!(source instanceof List<?> items)) {
+                        return;
+                    }
+                    for (int i = 0; i < items.size(); i++) {
+                        Object item = items.get(i);
+                        Map<String, Object> scope = item instanceof Map<?, ?> ? asMap(item) : new LinkedHashMap<>();
+                        if (!(item instanceof Map<?, ?>)) {
+                            scope.put("_item", item);
+                        }
+                        scope.put("_index", (long) (i + 1));
+                        scope.put("_count", (long) items.size());
+                        scopes.add(scope);
+                        try {
+                            renderBlocks((List<?>) block.get("blocks"), scopes, options, payload, ops);
+                        } finally {
+                            scopes.remove(scopes.size() - 1);
+                        }
+                    }
+                }
+                case "qr" -> {
+                    String data = interpolate(asString(block.get("value"), ""), scopes).trim();
+                    if (data.isEmpty()) {
+                        return;
+                    }
+                    QRCode.QRErrorCorrectionLevel level = block.containsKey("qrErrorLevel")
+                        ? parseQrErrorLevel(asString(block.get("qrErrorLevel"), "M")) : options.qrErrorLevel;
+                    ops.add(new Qr(data, asString(block.get("align"), "center"), asInt(block.get("qrSize"), options.qrModuleSize), level));
+                }
+                case "barcode" -> {
+                    String data = interpolate(asString(block.get("value"), ""), scopes).trim();
+                    if (data.isEmpty()) {
+                        return;
+                    }
+                    BarCode.BarCodeSystem system = BARCODE_SYSTEMS.get(asString(block.get("system"), "CODE128").toUpperCase(Locale.ROOT));
+                    if (system == BarCode.BarCodeSystem.CODE128 && !data.startsWith("{")) {
+                        data = "{B" + data;
+                    }
+                    ops.add(new Bar(data, asString(block.get("align"), "center"), system,
+                        asInt(block.get("barWidth"), 2), asInt(block.get("height"), 80), asBoolean(block.get("showText"), true)));
+                }
+                default -> throw new IllegalArgumentException("Tipo de bloque desconocido: " + type);
+            }
+        }
+
+        private static int widthFor(int size, PrintOptions options) {
+            return size == 3 ? Math.max(12, options.baseWidth / 2) : options.baseWidth;
+        }
+
+        private static List<String> wrap(String text, int width, int maxLines) {
+            List<String> lines = new ArrayList<>();
+            appendLimited(lines, text, width, maxLines);
+            return lines;
+        }
+
+        private static void addLines(List<Op> ops, List<String> lines, String align, boolean bold, int size) {
+            for (String line : lines) {
+                ops.add(new Line(line, align, bold, size));
+            }
+        }
+
+        // ---------- Expresiones ----------
+
+        /** Permite escribir "if": "{{Venta.Qr}}" ademas de "if": "Venta.Qr". */
+        private static String stripBraces(String expression) {
+            String e = expression.trim();
+            return e.startsWith("{{") && e.endsWith("}}") ? e.substring(2, e.length() - 2) : e;
+        }
+
+        static String interpolate(String text, List<Map<String, Object>> scopes) {
+            Matcher m = PLACEHOLDER.matcher(text);
+            StringBuilder sb = new StringBuilder();
+            while (m.find()) {
+                m.appendReplacement(sb, Matcher.quoteReplacement(evaluateText(m.group(1), scopes)));
+            }
+            m.appendTail(sb);
+            return sb.toString();
+        }
+
+        private static String evaluateText(String expression, List<Map<String, Object>> scopes) {
+            String[] parts = expression.split("\\|");
+            String value = toText(evaluate(parts[0], scopes));
+            for (int i = 1; i < parts.length; i++) {
+                value = applyFilter(parts[i].trim(), value);
+            }
+            return value;
+        }
+
+        /** Evalua "A ?? B ?? 'literal'": devuelve la primera alternativa con valor. */
+        static Object evaluate(String expression, List<Map<String, Object>> scopes) {
+            String alternatives = expression.split("\\|")[0];
+            for (String raw : alternatives.split("\\?\\?")) {
+                String alternative = raw.trim();
+                if (alternative.length() >= 2 && (alternative.startsWith("'") && alternative.endsWith("'")
+                    || alternative.startsWith("\"") && alternative.endsWith("\""))) {
+                    return alternative.substring(1, alternative.length() - 1);
+                }
+                Object value = resolvePath(alternative, scopes);
+                if (isPresent(value)) {
+                    return value;
+                }
+            }
+            return null;
+        }
+
+        private static Object resolvePath(String path, List<Map<String, Object>> scopes) {
+            String[] segments = path.split("\\.");
+            for (int s = scopes.size() - 1; s >= 0; s--) {
+                Map<String, Object> scope = scopes.get(s);
+                if (!scope.containsKey(segments[0])) {
+                    continue;
+                }
+                Object current = scope.get(segments[0]);
+                for (int i = 1; i < segments.length && current != null; i++) {
+                    if (current instanceof Map<?, ?> map) {
+                        current = map.get(segments[i]);
+                    } else if (current instanceof List<?> list && segments[i].matches("\\d+")) {
+                        int index = Integer.parseInt(segments[i]);
+                        current = index < list.size() ? list.get(index) : null;
+                    } else {
+                        current = null;
+                    }
+                }
+                return current;
+            }
+            return null;
+        }
+
+        static boolean isPresent(Object value) {
+            if (value == null || Boolean.FALSE.equals(value)) {
+                return false;
+            }
+            if (value instanceof String s) {
+                return !s.isBlank();
+            }
+            if (value instanceof List<?> list) {
+                return !list.isEmpty();
+            }
+            if (value instanceof Map<?, ?> map) {
+                return !map.isEmpty();
+            }
+            return true;
+        }
+
+        private static String toText(Object value) {
+            if (value == null) {
+                return "";
+            }
+            if (value instanceof Map<?, ?> || value instanceof List<?>) {
+                return Json.stringify(value);
+            }
+            return String.valueOf(value);
+        }
+
+        private static String applyFilter(String filter, String value) {
+            return switch (filter) {
+                case "upper" -> value.toUpperCase(Locale.ROOT);
+                case "lower" -> value.toLowerCase(Locale.ROOT);
+                case "trim" -> value.trim();
+                case "money" -> formatMoney(value);
+                default -> value;
+            };
+        }
+
+        private static String formatMoney(String value) {
+            String clean = value.replace("$", "").replace(",", "").trim();
+            if (clean.isEmpty()) {
+                return value;
+            }
+            try {
+                BigDecimal number = new BigDecimal(clean).setScale(2, RoundingMode.HALF_UP);
+                return new DecimalFormat("#,##0.00", DecimalFormatSymbols.getInstance(Locale.US)).format(number);
+            } catch (NumberFormatException e) {
+                return value;
+            }
+        }
+
+        // ---------- Salida ----------
+
+        static void write(EscPos escpos, List<Op> ops) throws Exception {
+            for (Op op : ops) {
+                if (op instanceof Line line) {
+                    escpos.writeLF(styleFor(line.size()).setJustification(toJustification(line.align())).setBold(line.bold()), line.text());
+                } else if (op instanceof Feed feed) {
+                    escpos.feed(feed.lines());
+                } else if (op instanceof Qr qr) {
+                    QRCode qrCode = new QRCode()
+                        .setJustification(toJustification(qr.align()))
+                        .setSize(qr.moduleSize())
+                        .setErrorCorrectionLevel(qr.level());
+                    escpos.write(qrCode, qr.data());
+                    escpos.writeLF("");
+                } else if (op instanceof Bar bar) {
+                    BarCode barCode = new BarCode()
+                        .setSystem(bar.system())
+                        .setJustification(toJustification(bar.align()))
+                        .setBarCodeSize(bar.moduleWidth(), bar.height())
+                        .setHRIPosition(bar.hri() ? BarCode.BarCodeHRIPosition.BelowBarCode : BarCode.BarCodeHRIPosition.NotPrinted_Default);
+                    escpos.write(barCode, bar.data());
+                }
+            }
+        }
+
+        /** Representacion para la vista previa de la UI web. */
+        static List<Map<String, Object>> preview(List<Op> ops) {
+            List<Map<String, Object>> lines = new ArrayList<>();
+            for (Op op : ops) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                if (op instanceof Line line) {
+                    item.put("type", "text");
+                    item.put("text", line.text());
+                    item.put("align", line.align());
+                    item.put("bold", line.bold());
+                    item.put("size", line.size());
+                } else if (op instanceof Feed feed) {
+                    item.put("type", "feed");
+                    item.put("lines", feed.lines());
+                } else if (op instanceof Qr qr) {
+                    item.put("type", "qr");
+                    item.put("value", qr.data());
+                    item.put("align", qr.align());
+                } else if (op instanceof Bar bar) {
+                    item.put("type", "barcode");
+                    item.put("value", bar.data().startsWith("{") ? bar.data().substring(2) : bar.data());
+                    item.put("align", bar.align());
+                }
+                lines.add(item);
+            }
+            return lines;
         }
     }
 
@@ -1117,24 +1574,14 @@ finally {
     }
 
     private static Style ticketStyle(PrintOptions options) {
-        return new Style().setFontName(Style.FontName.Font_A_Default)
-            .setFontSize(options.fontSize == 3 ? Style.FontSize._2 : Style.FontSize._1,
-                options.fontSize >= 2 ? Style.FontSize._2 : Style.FontSize._1);
+        return styleFor(options.fontSize);
     }
 
-    private static void writeCompanyHeader(EscPos escpos, String company, int width, Map<String, Object> payload) throws Exception {
-        if (company.isBlank()) return;
-        Settings config = settingsRef.get();
-        int size = ticketFontSize(payload);
-        int spacing = asInt(payload.get("companySpacing"), config.companySpacing);
-        if (size < 1 || size > 3 || spacing < 0 || spacing > 3)
-            throw new IllegalArgumentException("Tamano de empresa: 1 a 3; espacio: 0 a 3 lineas.");
-        Style style = new Style().setFontName(Style.FontName.Font_A_Default)
+    /** 1 = normal, 2 = doble altura, 3 = doble ancho y altura. */
+    private static Style styleFor(int size) {
+        return new Style().setFontName(Style.FontName.Font_A_Default)
             .setFontSize(size == 3 ? Style.FontSize._2 : Style.FontSize._1,
-                size >= 2 ? Style.FontSize._2 : Style.FontSize._1)
-            .setJustification(EscPosConst.Justification.Center).setBold(true);
-        writeWrapped(escpos, style, company, width);
-        if (spacing > 0) escpos.feed(spacing);
+                size >= 2 ? Style.FontSize._2 : Style.FontSize._1);
     }
 
     private static void writeWrapped(EscPos escpos, Style style, String text, int width) throws Exception {
@@ -1157,7 +1604,7 @@ finally {
             return "nota_venta";
         }
         type = type.trim().toLowerCase(Locale.ROOT);
-        if ("factura".equals(type) || "nota_venta".equals(type)) {
+        if ("factura".equals(type) || "nota_venta".equals(type) || ticketTemplateExists(type)) {
             return type;
         }
         return "nota_venta";
@@ -1172,6 +1619,7 @@ finally {
         options.drawer = asBoolean(payload.get("drawer"), false);
         options.feed = asInt(payload.get("feed"), 3);
         options.ticketWidth = parseTicketWidth(payload);
+        options.baseWidth = options.ticketWidth;
         options.fontSize = ticketFontSize(payload);
         if (options.fontSize == 3) options.ticketWidth = Math.max(12, options.ticketWidth / 2);
         options.designVersion = parseDesignVersion(payload);
@@ -1187,40 +1635,20 @@ finally {
         return options;
     }
 
-    private static RenderPlan renderByTemplate(Map<String, Object> payload, PrintOptions options) {
-        RenderPlan plan = new RenderPlan();
-        if ("factura".equals(options.ticketType)) {
-            plan.lines = buildFacturaLines(payload, options);
-            plan.alignOverride = "left";
-            plan.boldOverride = Boolean.FALSE;
-            Map<String, Object> data = asMap(payload.get("data"));
-            if (data.isEmpty()) {
-                data = payload;
-            }
-            Map<String, Object> venta = asMap(data.get("Venta"));
-            plan.qrData = asString(firstPresentValue(venta, "Qr", "QR"), "");
-            return plan;
-        }
-        if ("nota_venta".equals(options.ticketType) && hasStructuredData(payload)) {
-            plan.lines = buildNotaVentaLines(payload, options);
-            plan.alignOverride = "left";
-            plan.boldOverride = Boolean.FALSE;
-            return plan;
-        }
-
-        plan.lines = new ArrayList<>();
+    private static List<String> plainLines(Map<String, Object> payload) {
+        List<String> lines = new ArrayList<>();
         Object linesObj = payload.get("lines");
         if (linesObj instanceof List<?>) {
             for (Object item : (List<?>) linesObj) {
-                plan.lines.add(item == null ? "" : String.valueOf(item));
+                lines.add(item == null ? "" : String.valueOf(item));
             }
         } else {
             String single = asString(payload.get("text"), "");
             if (!single.isBlank()) {
-                plan.lines.add(single);
+                lines.add(single);
             }
         }
-        return plan;
+        return lines;
     }
 
     private static int parseTicketWidth(Map<String, Object> payload) {
@@ -1276,158 +1704,6 @@ finally {
         return !data.isEmpty() && data.containsKey("Venta");
     }
 
-    private static List<String> buildNotaVentaLines(Map<String, Object> payload, PrintOptions options) {
-        int width = options.ticketWidth;
-        String divider = getDivider(options, width);
-        List<String> lines = new ArrayList<>();
-
-        Map<String, Object> data = asMap(payload.get("data"));
-        if (data.isEmpty()) {
-            data = payload;
-        }
-        Map<String, Object> cliente = asMap(data.get("Cliente"));
-        Map<String, Object> venta = asMap(data.get("Venta"));
-        @SuppressWarnings("unchecked")
-        List<Object> productos = (List<Object>) venta.getOrDefault("Productos", List.of());
-
-        lines.add(centerText("NOTA DE VENTA", width));
-        lines.add(divider);
-        appendWrapped(lines, asString(data.get("Empresa"), ""), width);
-        appendWrapped(lines, asString(data.get("Razon_Social"), ""), width);
-        appendWrapped(lines, "RFC: " + asString(data.get("Rfc"), ""), width);
-        appendWrapped(lines, asString(data.get("Direccion"), ""), width);
-        appendWrapped(lines, "TEL: " + asString(data.get("Telefono"), ""), width);
-        lines.add(divider);
-
-        appendWrapped(lines, "Folio: " + asString(venta.get("Serie"), "") + "-" + asString(venta.get("Folio"), ""), width);
-        appendWrapped(lines, "Fecha: " + asString(venta.get("Fecha"), ""), width);
-        appendWrapped(lines, "Cliente: " + asString(cliente.get("Nombre"), ""), width);
-        appendWrapped(lines, "RFC: " + asString(cliente.get("Rfc"), ""), width);
-        lines.add(divider);
-        lines.add("PRODUCTOS");
-        lines.add(divider);
-
-        for (Object obj : productos) {
-            Map<String, Object> p = asMap(obj);
-            String cantidad = asString(p.get("Cantidad"), "1");
-            String clave = asString(p.get("Clave"), "");
-            String nombre = asString(p.get("Nombre"), "");
-            String precio = asString(p.get("Precio"), "0.00");
-            String importe = asString(p.get("Importe"), "0.00");
-
-            if (nombre.isBlank()) {
-                nombre = clave;
-            }
-            appendProductText(lines, cantidad + " x " + nombre, width);
-            if (!clave.isBlank() && !clave.equals(nombre)) {
-                appendWrapped(lines, "Clave: " + clave, width);
-            }
-            lines.add(twoCol("P.Unit: $" + precio, "Imp: $" + importe, width));
-            lines.add(repeat(".", width));
-        }
-
-        lines.add(divider);
-        lines.add(twoCol("SUBTOTAL", "$ " + asString(venta.get("SubTotal"), "0.00"), width));
-        lines.add(twoCol("DESCUENTO", "$ " + asString(venta.get("Descuento"), "0.00"), width));
-        lines.add(twoCol("IMPUESTOS", "$ " + asString(venta.get("Impuestos"), "0.00"), width));
-        lines.add(twoCol("TOTAL", "$ " + asString(venta.get("Total"), "0.00"), width));
-        lines.add(twoCol("CAMBIO", "$ " + asString(venta.get("Cambio"), "0.00"), width));
-        lines.add(divider);
-        appendWrapped(lines, asString(venta.get("CantLetra"), ""), width);
-        lines.add(divider);
-        appendWrapped(lines, asString(venta.get("TkFooter"), ""), width);
-        appendWrapped(lines, asString(venta.get("SitioWeb"), ""), width);
-        lines.add(centerText("GRACIAS POR SU COMPRA", width));
-        return lines;
-    }
-
-    private static List<String> buildFacturaLines(Map<String, Object> payload, PrintOptions options) {
-        int width = options.ticketWidth;
-        String divider = getDivider(options, width);
-        List<String> lines = new ArrayList<>();
-
-        Map<String, Object> data = asMap(payload.get("data"));
-        if (data.isEmpty()) {
-            data = payload;
-        }
-        Map<String, Object> cliente = asMap(data.get("Cliente"));
-        Map<String, Object> venta = asMap(data.get("Venta"));
-        @SuppressWarnings("unchecked")
-        List<Object> productos = (List<Object>) venta.getOrDefault("Productos", List.of());
-
-        String empresa = asString(data.get("Empresa"), "");
-        if (!empresa.isBlank()) {
-            lines.add("\u001bE\u0001" + centerText(empresa, width) + "\u001bE\u0000");
-        }
-        String razon = asString(data.get("Razon_Social"), "");
-        if (!razon.isBlank()) {
-            lines.add(centerText(razon, width));
-        }
-        String rfc = asString(data.get("Rfc"), "");
-        if (!rfc.isBlank()) {
-            lines.add(centerText("R.F.C: " + rfc, width));
-        }
-        String direccion = asString(data.get("Direccion"), "");
-        if (!direccion.isBlank()) {
-            lines.add(centerText(direccion, width));
-        }
-        String telefono = asString(data.get("Telefono"), "");
-        if (!telefono.isBlank()) {
-            lines.add(centerText("Telefono: " + telefono, width));
-        }
-        String regimen = asString(data.get("Reg_Fiscal"), "");
-        if (!regimen.isBlank()) {
-            lines.add(centerText("Regimen Fiscal: " + regimen, width));
-        }
-        lines.add(divider);
-
-        appendWrapped(lines, "Cliente: " + asString(cliente.get("Nombre"), ""), width);
-        appendWrapped(lines, "RFC: " + asString(cliente.get("Rfc"), ""), width);
-        appendWrapped(lines, "Regimen Fiscal: " + asString(cliente.get("Reg_Fiscal"), ""), width);
-        appendWrapped(lines, "CP: " + asString(cliente.get("CP"), ""), width);
-        lines.add(divider);
-
-        appendWrapped(lines, "Serie/Folio: " + asString(venta.get("Serie"), "") + "-" + asString(venta.get("Folio"), ""), width);
-        appendWrapped(lines, "UUID: " + asString(venta.get("Folio Fiscal"), ""), width);
-        appendWrapped(lines, "Fecha Emision: " + asString(firstPresentValue(venta, "Fecha y hora de Emision", "Fecha y hora de Emisión"), ""), width);
-        appendWrapped(lines, "Fecha Certificacion: " + asString(firstPresentValue(venta, "Fecha y hora de Certificacion", "Fecha y hora de Certificación"), ""), width);
-        appendWrapped(lines, "Moneda: " + asString(venta.get("Moneda"), ""), width);
-        appendWrapped(lines, "Metodo de Pago: " + asString(firstPresentValue(venta, "Metodo de Pago", "Método de Pago"), ""), width);
-        appendWrapped(lines, "Forma de Pago: " + asString(venta.get("Forma de Pago"), ""), width);
-        appendWrapped(lines, "Uso CFDI: " + asString(venta.get("Uso CFDI"), ""), width);
-        lines.add(divider);
-
-        lines.add("Cant, / Unidad / P. Unit / Importe");
-        lines.add(divider);
-        for (Object obj : productos) {
-            Map<String, Object> p = asMap(obj);
-            String cantidad = asString(p.get("Cantidad"), "1");
-            String nombre = asString(p.get("Nombre"), "");
-            String clave = asString(p.get("Clave"), "");
-            String importe = asString(p.get("Importe"), "0.00");
-
-            appendProductText(lines, cantidad + " x " + nombre, width);
-            appendWrapped(lines, "Clave: " + clave, width);
-            lines.add(rightText("$ " + importe, width));
-        }
-
-       
-        lines.add(twoCol("Subtotal", "$ " + asString(venta.get("Subtotal"), "0.00"), width));
-        lines.add(twoCol("Impuestos", "$ " + asString(venta.get("Impuestos"), "0.00"), width));
-        lines.add(twoCol("Total", "$ " + asString(venta.get("Total"), "0.00"), width));
-        lines.add(divider);
-        appendWrapped(lines, asString(venta.get("CantLetra"), ""), width);
-        lines.add(divider);
-        appendWrapped(lines, "Sello Digital del CFDI:", width);
-        appendWrapped(lines, asString(venta.get("Sello Digital del CFDI"), ""), width);
-        appendWrapped(lines, "Sello Digital del SAT:", width);
-        appendWrapped(lines, asString(venta.get("Sello Digital del SAT"), ""), width);
-        appendWrapped(lines, "Cadena Original del CFDI:", width);
-        appendWrapped(lines, asString(venta.get("COCCSAT"), ""), width);
-        appendWrapped(lines, "Escanea QR para validar CFDI", width);
-        return lines;
-    }
-
     private static String getDivider(PrintOptions options, int width) {
         if ("v2".equals(options.designVersion) || "compact".equals(options.designVersion)) {
             return repeat("=", width);
@@ -1435,17 +1711,10 @@ finally {
         return repeat("-", width);
     }
 
-    private static Object firstPresentValue(Map<String, Object> map, String... keys) {
-        for (String key : keys) {
-            if (map.containsKey(key) && map.get(key) != null) {
-                return map.get(key);
-            }
-        }
-        return null;
-    }
-
     static class PrintOptions {
         int fontSize;
+        /** Caracteres por linea con letra normal; ticketWidth es el ancho efectivo con el tamano global. */
+        int baseWidth;
         String ticketType;
         String align;
         boolean bold;
@@ -1457,13 +1726,6 @@ finally {
         String designVersion;
         int qrModuleSize;
         QRCode.QRErrorCorrectionLevel qrErrorLevel;
-    }
-
-    static class RenderPlan {
-        List<String> lines = new ArrayList<>();
-        String qrData;
-        String alignOverride;
-        Boolean boldOverride;
     }
 
     private static Map<String, Object> asMap(Object value) {
@@ -1478,19 +1740,19 @@ finally {
     }
 
     private static void appendProductText(List<String> lines, String text, int width) {
-        List<String> wrapped = new ArrayList<>();
-        appendWrapped(wrapped, text, width);
-        if (wrapped.size() > 2) {
-            String second = wrapped.get(1);
-            wrapped.set(1, second.substring(0, Math.min(second.length(), width - 3)).stripTrailing() + "...");
-        }
-        lines.addAll(wrapped.subList(0, Math.min(2, wrapped.size())));
+        appendLimited(lines, text, width, 2);
     }
 
-    private static void writeProductText(EscPos escpos, Style style, String text, int width) throws Exception {
-        List<String> lines = new ArrayList<>();
-        appendProductText(lines, text, width);
-        for (String line : lines) escpos.writeLF(style, line);
+    /** Ajusta el texto al ancho; si maxLines > 0 y no cabe, corta en esa linea y agrega "...". */
+    private static void appendLimited(List<String> lines, String text, int width, int maxLines) {
+        List<String> wrapped = new ArrayList<>();
+        appendWrapped(wrapped, text, width);
+        if (maxLines > 0 && wrapped.size() > maxLines) {
+            String last = wrapped.get(maxLines - 1);
+            wrapped.set(maxLines - 1, last.substring(0, Math.min(last.length(), width - 3)).stripTrailing() + "...");
+            wrapped = wrapped.subList(0, maxLines);
+        }
+        lines.addAll(wrapped);
     }
 
     private static void appendWrapped(List<String> lines, String text, int width) {
@@ -1517,27 +1779,6 @@ finally {
             sb.append(text);
         }
         return sb.toString();
-    }
-
-    private static String centerText(String text, int width) {
-        if (text == null) {
-            text = "";
-        }
-        if (text.length() >= width) {
-            return text.substring(0, width);
-        }
-        int left = (width - text.length()) / 2;
-        return repeat(" ", left) + text;
-    }
-
-    private static String rightText(String text, int width) {
-        if (text == null) {
-            text = "";
-        }
-        if (text.length() >= width) {
-            return text;
-        }
-        return repeat(" ", width - text.length()) + text;
     }
 
     private static String twoCol(String left, String right, int width) {
@@ -1762,6 +2003,156 @@ finally {
         }
     }
 
+    private static String queryParam(HttpExchange exchange, String key) {
+        String query = exchange.getRequestURI().getRawQuery();
+        if (query == null) {
+            return "";
+        }
+        for (String part : query.split("&")) {
+            int eq = part.indexOf('=');
+            String name = URLDecoder.decode(eq < 0 ? part : part.substring(0, eq), StandardCharsets.UTF_8);
+            if (name.equals(key)) {
+                return eq < 0 ? "" : URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8);
+            }
+        }
+        return "";
+    }
+
+    private static String readBodyLimited(HttpExchange exchange, int maxBytes) throws IOException {
+        byte[] bytes = exchange.getRequestBody().readNBytes(maxBytes + 1);
+        if (bytes.length > maxBytes) {
+            throw new IllegalArgumentException("El contenido supera el maximo de " + (maxBytes / 1024) + " KB.");
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private static Map<String, Object> ticketTemplateResponse(String name) {
+        String custom = readCustomTicketTemplate(name);
+        String builtIn = readBuiltInTicketTemplate(name);
+        if (custom == null && builtIn == null) {
+            return null;
+        }
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("ok", true);
+        response.put("name", name);
+        response.put("custom", custom != null);
+        response.put("builtIn", builtIn != null);
+        response.put("source", custom != null ? custom : builtIn);
+        if (custom != null) {
+            try {
+                parseTicketTemplate(custom);
+            } catch (IllegalArgumentException e) {
+                response.put("warning", "La plantilla guardada tiene errores y se imprime con la original: " + e.getMessage());
+            }
+        }
+        return response;
+    }
+
+    /** GET /printer/templates: plantillas de ticket disponibles. */
+    static class TicketTemplateListHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (handleOptions(exchange)) return;
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendJson(exchange, 405, Map.of("ok", false, "error", "Metodo no permitido"));
+                return;
+            }
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("ok", true);
+            response.put("templates", listTicketTemplates());
+            sendJson(exchange, 200, response);
+        }
+    }
+
+    /**
+     * GET /printer/template?name=x devuelve la plantilla (personalizada u original).
+     * POST /printer/template?name=x guarda el JSON recibido; un cuerpo vacio elimina la personalizada.
+     */
+    static class TicketTemplateHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (handleOptions(exchange)) return;
+            try {
+                String name = queryParam(exchange, "name").trim().toLowerCase(Locale.ROOT);
+                requireTicketTemplateName(name);
+                if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                    String body = readBodyLimited(exchange, MAX_TEMPLATE_BYTES).trim();
+                    if (body.isEmpty()) {
+                        Files.deleteIfExists(customTicketTemplatePath(name));
+                    } else {
+                        saveCustomTicketTemplate(name, body);
+                    }
+                } else if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                    sendJson(exchange, 405, Map.of("ok", false, "error", "Metodo no permitido"));
+                    return;
+                }
+                Map<String, Object> response = ticketTemplateResponse(name);
+                if (response == null) {
+                    if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                        sendJson(exchange, 200, Map.of("ok", true, "name", name, "deleted", true));
+                    } else {
+                        sendJson(exchange, 404, Map.of("ok", false, "error", "No existe la plantilla de ticket: " + name));
+                    }
+                    return;
+                }
+                sendJson(exchange, 200, response);
+            } catch (IllegalArgumentException e) {
+                sendJson(exchange, 400, Map.of("ok", false, "error", e.getMessage()));
+            } catch (Exception e) {
+                e.printStackTrace(System.err);
+                sendJson(exchange, 500, Map.of("ok", false, "error", "No se pudo guardar la plantilla en " + TICKET_TEMPLATE_DIR));
+            }
+        }
+    }
+
+    /**
+     * POST /printer/template/preview: { "name" | "template", "data", opciones de formato }.
+     * Devuelve los renglones que se imprimirian, sin enviar nada a la impresora.
+     */
+    static class TicketTemplatePreviewHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (handleOptions(exchange)) return;
+            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendJson(exchange, 405, Map.of("ok", false, "error", "Metodo no permitido"));
+                return;
+            }
+            try {
+                Object parsed = Json.parse(readBodyLimited(exchange, MAX_TEMPLATE_BYTES * 4));
+                if (!(parsed instanceof Map<?, ?>)) {
+                    throw new IllegalArgumentException("JSON invalido");
+                }
+                Map<String, Object> payload = asMap(parsed);
+                List<String> warnings = new ArrayList<>();
+                Map<String, Object> template;
+                if (payload.get("template") instanceof Map<?, ?> inline) {
+                    template = asMap(inline);
+                    TicketTemplate.validate(template);
+                } else {
+                    String name = asString(payload.get("name"), asString(payload.get("templateName"), "nota_venta")).trim().toLowerCase(Locale.ROOT);
+                    template = loadTicketTemplate(name, warnings);
+                    if (template == null) {
+                        throw new IllegalArgumentException("No existe la plantilla de ticket: " + name);
+                    }
+                }
+                PrintOptions options = parsePrintOptions(payload);
+                List<TicketTemplate.Op> ops = TicketTemplate.render(template, asMap(payload.get("data")), options, payload);
+                Map<String, Object> response = new LinkedHashMap<>();
+                response.put("ok", true);
+                response.put("width", options.baseWidth);
+                response.put("lines", TicketTemplate.preview(ops));
+                if (!warnings.isEmpty()) {
+                    response.put("warnings", warnings);
+                }
+                sendJson(exchange, 200, response);
+            } catch (IllegalArgumentException e) {
+                sendJson(exchange, 400, Map.of("ok", false, "error", e.getMessage()));
+            } catch (Exception e) {
+                sendJson(exchange, 500, Map.of("ok", false, "error", String.valueOf(e.getMessage())));
+            }
+        }
+    }
+
     static class RootHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange exchange) throws IOException {
@@ -1969,16 +2360,20 @@ finally {
                 Map<String, Object> payload = (Map<String, Object>) map;
 
                 PrintOptions options = parsePrintOptions(payload);
-                byte[] bytes = buildEscPosBytes(payload);
+                List<String> warnings = new ArrayList<>();
+                byte[] bytes = buildEscPosBytes(payload, warnings);
                 printEscPos(printer, bytes);
-                sendJson(exchange, 200, Map.of(
-                    "ok", true,
-                    "bytes", bytes.length,
-                    "printer", printer.getName(),
-                    "ticketType", options.ticketType,
-                    "ticketWidth", options.ticketWidth,
-                    "designVersion", options.designVersion
-                ));
+                Map<String, Object> response = new LinkedHashMap<>();
+                response.put("ok", true);
+                response.put("bytes", bytes.length);
+                response.put("printer", printer.getName());
+                response.put("ticketType", options.ticketType);
+                response.put("ticketWidth", options.ticketWidth);
+                response.put("designVersion", options.designVersion);
+                if (!warnings.isEmpty()) {
+                    response.put("warnings", warnings);
+                }
+                sendJson(exchange, 200, response);
             } catch (IllegalArgumentException e) {
                 sendJson(exchange, 400, Map.of("ok", false, "error", e.getMessage()));
             } catch (Exception e) {

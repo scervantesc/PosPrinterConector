@@ -46,12 +46,11 @@ public class PrintingRegressionTest {
         String output = new String(ticket, StandardCharsets.ISO_8859_1);
         check(output.contains("123456789012345678901234\n"), "Plain ticket not wrapped");
         for (int size = 1; size <= 3; size++) {
-            ByteArrayOutputStream headerOut = new ByteArrayOutputStream();
-            try (var escpos = new com.github.anastaciocintra.escpos.EscPos(headerOut)) {
-                call("writeCompanyHeader", new Class<?>[]{com.github.anastaciocintra.escpos.EscPos.class, String.class, int.class, Map.class},
-                    escpos, "123456789012345678901234567890", size == 3 ? 16 : 32, Map.of("ticketFontSize", size, "companySpacing", 2));
-            }
-            byte[] header = headerOut.toByteArray();
+            byte[] header = (byte[]) call("buildEscPosBytes", mapType, Map.of(
+                "template", Map.of("blocks", List.of(Map.of("type", "header"))),
+                "data", Map.of("Empresa", "123456789012345678901234567890"),
+                "charactersPerLine", 32, "ticketFontSize", size, "companySpacing", 2,
+                "printLogo", false, "feed", 0, "cut", false));
             int sizeByte = size == 3 ? 17 : size == 2 ? 1 : 0;
             boolean fontFound = false;
             for (int i = 0; i + 2 < header.length; i++) {

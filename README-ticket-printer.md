@@ -88,14 +88,76 @@ Invoke-RestMethod http://127.0.0.1:5001/printer -Method Post -ContentType "appli
 - `rawBase64`: bytes ESC/POS directos en base64 (si viene, se imprime tal cual)
 - `data`: objeto de factura (cuando `ticketType = factura`)
 
-### Nota de venta estructurada
-Para `ticketType = nota_venta`, tambien soporta objeto estructurado en `data`:
+- `template`: plantilla completa para este ticket (opcional, ver abajo)
+- `templateName`: usa una plantilla guardada distinta a la de `ticketType`
+
+### Nota de venta y factura estructuradas
+Para `ticketType = nota_venta` (con `data.Venta`) y `ticketType = factura`, el ticket se arma con una **plantilla** a partir de `data`:
 - `data.Cliente`
 - `data.Venta`
 - `data.Venta.Productos`
 
-### Factura con QR nativo ESC/POS
-- Si `ticketType = factura` y llega `data.Venta.Qr`, se imprime el QR de forma nativa en ESC/POS.
+Sin `data.Venta`, `nota_venta` imprime `lines` o `text` como texto libre.
+
+## Plantillas de ticket (diseño sin modificar codigo)
+El diseño de cada tipo de ticket es un JSON con una lista de bloques. Se edita desde la UI web (seccion **Diseño del ticket**, con vista previa) o por API. Para imprimir un campo nuevo basta con que tu sistema lo envie en `data` y agregar un bloque a la plantilla.
+
+- Plantillas incluidas: `ticket-templates\nota_venta.json` y `ticket-templates\factura.json` (dentro del JAR).
+- Las personalizadas se guardan en `%APPDATA%\TicketPrinter\ticket-templates\<nombre>.json` y tienen prioridad. "Restaurar original" borra la personalizada.
+- Puedes crear tipos nuevos (por ejemplo `cotizacion`) y usarlos con `"ticketType": "cotizacion"`.
+- Si un archivo personalizado se edita a mano y queda con errores, se imprime con la original y la respuesta de `/printer` incluye `warnings`.
+
+Ejemplo:
+```json
+{
+  "blocks": [
+    { "type": "header", "value": "{{Empresa}}" },
+    { "type": "text", "value": "Folio: {{Venta.Serie}}-{{Venta.Folio}}" },
+    { "type": "text", "value": "Vendedor: {{Venta.Vendedor}}", "if": "Venta.Vendedor" },
+    { "type": "divider" },
+    { "type": "repeat", "source": "Venta.Productos", "blocks": [
+      { "type": "text", "value": "{{Cantidad ?? '1'}} x {{Nombre ?? Clave}}", "maxLines": 2 },
+      { "type": "columns", "left": "${{Precio}}", "right": "${{Importe | money}}" }
+    ]},
+    { "type": "columns", "left": "TOTAL", "right": "$ {{Venta.Total | money}}", "bold": true },
+    { "type": "qr", "value": "{{Venta.Qr}}", "if": "Venta.Qr" },
+    { "type": "feed", "lines": 2 }
+  ]
+}
+```
+
+Marcadores dentro de los textos:
+- `{{Venta.Folio}}`: valor del campo (vacio si no llega). Las claves pueden tener espacios o acentos: `{{Venta.Folio Fiscal}}`.
+- `{{A ?? B ?? 'texto'}}`: primera alternativa con valor.
+- Filtros: `| money` (1,234.50), `| upper`, `| lower`, `| trim`.
+- Dentro de `repeat`: campos del elemento, `{{_index}}` (desde 1) y `{{_count}}`.
+
+Bloques:
+| type | Campos | Uso |
+|---|---|---|
+| `header` | `value` (por defecto `{{Empresa}}`), `spacing` | Empresa centrada en negritas con el tamano y espacio del formato guardado |
+| `text` | `value`, `maxLines` | Renglon que se ajusta al ancho; con `maxLines` se corta con "..." |
+| `columns` | `left`, `right` | Dos columnas en un renglon (totales) |
+| `divider` | `char` | Linea separadora (por defecto `-`, o `=` con `designVersion` v2) |
+| `feed` | `lines` (0 a 10) | Renglones en blanco |
+| `repeat` | `source`, `blocks` | Repite los bloques por cada elemento de una lista |
+| `group` | `blocks` | Agrupa bloques, normalmente con `if` |
+| `qr` | `value`, `qrSize` (2 a 10), `qrErrorLevel` | Codigo QR nativo ESC/POS |
+| `barcode` | `value`, `system` (CODE128, CODE39, EAN13, EAN8, UPCA, ITF, CODABAR, CODE93), `height`, `barWidth`, `showText` | Codigo de barras |
+
+Opciones comunes: `align` (`left`, `center`, `right`), `bold`, `size` (1 normal, 2 alto, 3 grande; el grande usa la mitad de caracteres), `if` / `unless` (el bloque se imprime solo si el campo tiene valor / no lo tiene).
+
+API:
+- `GET /printer/templates`: lista de plantillas (`builtIn`, `custom`).
+- `GET /printer/template?name=nota_venta`: JSON de la plantilla en uso (`source`).
+- `POST /printer/template?name=nota_venta` con el JSON: valida y guarda. Cuerpo vacio: restaura la original o elimina una propia.
+- `POST /printer/template/preview` con `{ "name" o "template", "data" }`: renglones que se imprimirian, sin usar la impresora.
+
+## Pruebas
+```powershell
+.\run-tests.ps1
+```
+Compila y ejecuta `tests\*.java` con un `APPDATA` aislado en `.verification\`; no envia nada a impresoras.
 
 ## UI local para seleccionar impresora
 - La UI web permite guardar papel **58 u 80 mm**, **caracteres por linea** (24 a 72) y ancho imprimible del logotipo.

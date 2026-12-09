@@ -1,0 +1,15 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "ticket-printer-test",
+      "runtimeExecutable": "powershell.exe",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "$env:APPDATA = (Join-Path (Get-Location) '.verification\\ui-appdata'); & 'C:\\Program Files\\Java\\jdk-27.0.1.1\\bin\\java.exe' -jar dist\\TicketPrinterServer.jar --no-ui"
+      ],
+      "port": 5001
+    }
+  ]
+}

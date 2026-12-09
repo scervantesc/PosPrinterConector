@@ -1,0 +1,43 @@
+{
+  "name": "nota_venta",
+  "description": "Nota de venta",
+  "blocks": [
+    { "type": "header", "value": "{{Empresa}}" },
+    { "type": "text", "value": "{{Razon_Social}}" },
+    { "type": "text", "value": "RFC: {{Rfc}}" },
+    { "type": "text", "value": "{{Direccion}}" },
+    { "type": "text", "value": "TEL: {{Telefono}}" },
+    { "type": "divider" },
+
+    { "type": "text", "value": "Folio: {{Venta.Serie}}-{{Venta.Folio}}" },
+    { "type": "text", "value": "Fecha: {{Venta.Fecha}}" },
+    { "type": "text", "value": "Cliente: {{Cliente.Nombre}}" },
+    { "type": "text", "value": "RFC: {{Cliente.Rfc}}" },
+    { "type": "divider" },
+    { "type": "text", "value": "Cant / Clave / Descripcion / P.Unit / Importe", "bold": true },
+    { "type": "divider" },
+
+    {
+      "type": "repeat",
+      "source": "Venta.Productos",
+      "blocks": [
+        { "type": "text", "value": "{{Cantidad ?? '1'}} x {{Nombre ?? Clave}}", "maxLines": 2 },
+        { "type": "columns", "left": "${{Precio ?? '0.00'}}", "right": "${{Importe ?? '0.00'}}" },
+        { "type": "divider", "char": "." }
+      ]
+    },
+
+    { "type": "divider" },
+    { "type": "columns", "left": "Subtotal", "right": "{{Venta.SubTotal ?? '0.00'}}" },
+    { "type": "columns", "left": "Descuento", "right": "{{Venta.Descuento ?? '0.00'}}" },
+    { "type": "columns", "left": "Impuestos", "right": "{{Venta.Impuestos ?? '0.00'}}" },
+    { "type": "columns", "left": "Total", "right": "{{Venta.Total ?? '0.00'}}", "bold": true },
+    { "type": "columns", "left": "Cambio", "right": "{{Venta.Cambio ?? '0.00'}}" },
+    { "type": "divider" },
+    { "type": "text", "value": "{{Venta.CantLetra}}" },
+    { "type": "divider" },
+    { "type": "text", "value": "{{Venta.TkFooter}}" },
+    { "type": "text", "value": "{{Venta.SitioWeb}}" },
+    { "type": "feed", "lines": 2 }
+  ]
+}

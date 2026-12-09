@@ -349,6 +349,91 @@
       details .body {
         padding-top: 0;
       }
+      textarea {
+        width: 100%;
+        min-width: 0;
+        padding: 11px 12px;
+        border: 1px solid #ccd7cf;
+        border-radius: 8px;
+        font: 12px/1.5 Consolas, monospace;
+        color: #23332e;
+        resize: vertical;
+        tab-size: 2;
+      }
+      textarea:focus {
+        outline: 3px solid #d6ede0;
+        border-color: var(--green);
+      }
+      .tpl-layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 20px;
+        align-items: start;
+        margin-top: 18px;
+      }
+      .tpl-paper {
+        background: #e9eee9;
+        border-radius: 10px;
+        padding: 16px;
+        max-height: 640px;
+        overflow: auto;
+      }
+      .tpl-receipt {
+        background: white;
+        box-shadow: 0 5px 14px #273e3212;
+        padding: 16px 10px;
+        font: 11px/1.45 Consolas, monospace;
+        color: #1d2b25;
+      }
+      .tpl-receipt div {
+        white-space: pre;
+        min-height: 1.45em;
+        overflow: hidden;
+      }
+      .tpl-receipt .s2 {
+        transform: scaleY(2);
+        transform-origin: top;
+        margin-bottom: 1.45em;
+      }
+      .tpl-receipt .s3 {
+        font-size: 22px;
+        line-height: 1.45;
+      }
+      .tpl-code {
+        display: inline-block;
+        border: 1px dashed #8a968f;
+        padding: 6px 8px;
+        margin: 4px 0;
+        font-size: 10px;
+        white-space: normal;
+        max-width: 100%;
+        overflow-wrap: anywhere;
+      }
+      .tpl-status {
+        font-size: 12px;
+        margin-top: 8px;
+        min-height: 18px;
+      }
+      .tpl-status.error {
+        color: #ab3b38;
+      }
+      .help code {
+        background: #eef3ef;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-size: 11px;
+      }
+      .help li {
+        margin: 6px 0;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #3d4f47;
+      }
+      @media (max-width: 1100px) {
+        .tpl-layout {
+          grid-template-columns: 1fr;
+        }
+      }
       @media (max-width: 850px) {
         .layout {
           grid-template-columns: 1fr;
@@ -562,6 +647,120 @@
           <section class="card">
             <div class="card-head">
               <span class="number">04</span>
+              <div>
+                <h3>Diseño del ticket</h3>
+                <p>
+                  Elige qué datos se imprimen y en qué orden. No necesitas
+                  modificar el programa.
+                </p>
+              </div>
+            </div>
+            <div class="body">
+              <label for="tplName">Plantilla</label>
+              <div class="inline">
+                <select id="tplName" onchange="loadTemplate()"></select
+                ><button onclick="newTemplate()">Nueva plantilla</button>
+              </div>
+              <p id="tplInfo" class="subtle"></p>
+              <div class="tpl-layout">
+                <div>
+                  <label for="tplSource">Bloques del ticket (JSON)</label
+                  ><textarea
+                    id="tplSource"
+                    rows="24"
+                    spellcheck="false"
+                    aria-describedby="tplStatus"
+                  ></textarea>
+                  <div id="tplStatus" class="tpl-status" role="status"></div>
+                  <details>
+                    <summary>Datos de ejemplo para la vista previa</summary>
+                    <div class="body">
+                      <textarea
+                        id="tplData"
+                        rows="14"
+                        spellcheck="false"
+                      ></textarea
+                      ><small
+                        >Usa la misma estructura que envía tu sistema en
+                        <code>data</code>. Solo se usan para la vista previa y la
+                        prueba.</small
+                      >
+                    </div>
+                  </details>
+                  <details class="help">
+                    <summary>Cómo editar la plantilla</summary>
+                    <div class="body">
+                      <ul>
+                        <li>
+                          Inserta un dato con <code>{{Venta.Folio}}</code>. Si el
+                          campo no llega, queda vacío.
+                        </li>
+                        <li>
+                          Alternativas: <code>{{Nombre ?? Clave}}</code> usa el
+                          primero con valor. Texto fijo:
+                          <code>{{Venta.Cambio ?? '0.00'}}</code>.
+                        </li>
+                        <li>
+                          Filtros: <code>| money</code> (1,234.50),
+                          <code>| upper</code>, <code>| lower</code>,
+                          <code>| trim</code>.
+                        </li>
+                        <li>
+                          <code>text</code>: renglón que se ajusta al ancho.
+                          Opciones <code>align</code> (left, center, right),
+                          <code>bold</code>, <code>size</code> (1 normal, 2 alto,
+                          3 grande) y <code>maxLines</code>.
+                        </li>
+                        <li>
+                          <code>columns</code>: <code>left</code> y
+                          <code>right</code> en un renglón, como totales.
+                        </li>
+                        <li>
+                          <code>header</code>: nombre de la empresa con el tamaño y
+                          el espacio del formato guardado.
+                        </li>
+                        <li>
+                          <code>divider</code> (opcional <code>char</code>),
+                          <code>feed</code> (<code>lines</code>),
+                          <code>qr</code> y <code>barcode</code>
+                          (<code>value</code>).
+                        </li>
+                        <li>
+                          <code>repeat</code> recorre una lista
+                          (<code>"source": "Venta.Productos"</code>); dentro se
+                          usan los campos del producto y
+                          <code>{{_index}}</code>.
+                        </li>
+                        <li>
+                          Cualquier bloque acepta <code>"if": "Venta.Qr"</code>
+                          (solo si hay valor) o <code>"unless"</code>.
+                          <code>group</code> agrupa bloques con una condición.
+                        </li>
+                      </ul>
+                    </div>
+                  </details>
+                  <div class="actions">
+                    <button class="primary" onclick="saveTemplate()">
+                      Guardar plantilla</button
+                    ><button onclick="printTemplateTest()">Imprimir prueba</button
+                    ><button id="tplReset" class="danger" onclick="resetTemplate()">
+                      Restaurar original
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label>Vista previa</label>
+                  <div class="tpl-paper">
+                    <div class="tpl-receipt" id="tplPreview"></div>
+                  </div>
+                  <small id="tplWidth"></small>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <span class="number">05</span>
               <div>
                 <h3>Etiquetas Brother</h3>
                 <p>Configuración independiente de los tickets.</p>
@@ -858,11 +1057,245 @@
           el("localLogo").style.display = "block";
         }
       });
+      // ---------- Diseño del ticket (plantillas) ----------
+      const sampleData = {
+        Empresa: "MI TIENDA",
+        Razon_Social: "Mi Tienda SA de CV",
+        Rfc: "MTI010101AB1",
+        Direccion: "Av. Juárez 100, Centro",
+        Telefono: "8112345678",
+        Reg_Fiscal: "601",
+        Cliente: { Nombre: "Público en general", Rfc: "XAXX010101000", Reg_Fiscal: "616", CP: "64000" },
+        Venta: {
+          Serie: "A",
+          Folio: "1001",
+          Fecha: "09/12/2026 10:30",
+          Vendedor: "Laura",
+          Productos: [
+            { Cantidad: 2, Clave: "A-001", Nombre: "Cable USB tipo C de 2 metros", Precio: "150.00", Importe: "300.00" },
+            { Cantidad: 1, Clave: "SRV-01", Nombre: "Servicio de instalación", Precio: "99.50", Importe: "99.50" },
+          ],
+          SubTotal: "399.50",
+          Subtotal: "399.50",
+          Descuento: "0.00",
+          Impuestos: "63.92",
+          Total: "463.42",
+          Cambio: "36.58",
+          CantLetra: "CUATROCIENTOS SESENTA Y TRES PESOS 42/100 M.N.",
+          TkFooter: "Gracias por su compra",
+          SitioWeb: "www.ejemplo.com",
+          "Folio Fiscal": "6F1C2A3B-0000-4000-8000-123456789ABC",
+          "Fecha y hora de Emision": "2026-12-09T10:30:00",
+          "Fecha y hora de Certificacion": "2026-12-09T10:31:00",
+          Moneda: "MXN",
+          "Metodo de Pago": "PUE",
+          "Forma de Pago": "01",
+          "Uso CFDI": "G03",
+          "Sello Digital del CFDI": "AbC123...",
+          "Sello Digital del SAT": "XyZ789...",
+          COCCSAT: "||1.1|6F1C2A3B|2026-12-09T10:31:00||",
+          Qr: "https://verificacfdi.facturaelectronica.sat.gob.mx/default.aspx?id=6F1C2A3B",
+        },
+      };
+      let templates = [],
+        tplDirty = false,
+        tplCurrent = "",
+        tplTimer;
+      function tplStatus(message, error = false) {
+        el("tplStatus").textContent = message;
+        el("tplStatus").className = "tpl-status" + (error ? " error" : "");
+      }
+      function tplInfo() {
+        const t = templates.find((x) => x.name === tplCurrent);
+        const origin = !t
+          ? "Nueva, todavía sin guardar"
+          : t.custom
+            ? t.builtIn
+              ? "Personalizada (puedes restaurar la original)"
+              : "Creada por ti"
+            : "Original de la app";
+        el("tplInfo").textContent =
+          origin +
+          " · se usa con ticketType = \"" +
+          tplCurrent +
+          "\"" +
+          (tplDirty ? " · cambios sin guardar" : "");
+        el("tplReset").textContent =
+          t && !t.builtIn ? "Eliminar plantilla" : "Restaurar original";
+        el("tplReset").hidden = !t || !t.custom;
+      }
+      function parseEditor(id, what) {
+        try {
+          return JSON.parse(el(id).value);
+        } catch (e) {
+          throw Error(what + " no es JSON válido: " + e.message);
+        }
+      }
+      async function loadTemplates(select) {
+        const j = await get("/printer/templates");
+        templates = j.templates || [];
+        const s = el("tplName");
+        s.replaceChildren();
+        for (const t of templates) {
+          const o = document.createElement("option");
+          o.value = t.name;
+          o.textContent =
+            t.name + (t.custom ? (t.builtIn ? " · personalizada" : " · propia") : "");
+          s.appendChild(o);
+        }
+        s.value = select || tplCurrent || "nota_venta";
+      }
+      async function loadTemplate(force = false) {
+        const name = el("tplName").value;
+        if (!force && tplDirty && name !== tplCurrent &&
+          !confirm("Hay cambios sin guardar en \"" + tplCurrent + "\". ¿Descartarlos?")) {
+          el("tplName").value = tplCurrent;
+          return;
+        }
+        const j = await get("/printer/template?name=" + encodeURIComponent(name));
+        tplCurrent = name;
+        el("tplSource").value = j.source;
+        tplDirty = false;
+        tplInfo();
+        tplStatus(j.warning || "", !!j.warning);
+        await previewTemplate();
+      }
+      function schedulePreview() {
+        tplDirty = true;
+        tplInfo();
+        clearTimeout(tplTimer);
+        tplTimer = setTimeout(previewTemplate, 400);
+      }
+      async function previewTemplate() {
+        try {
+          const body = {
+            template: parseEditor("tplSource", "La plantilla"),
+            data: parseEditor("tplData", "Los datos de ejemplo"),
+          };
+          const r = await fetch("/printer/template/preview", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const j = await r.json();
+          if (!r.ok || !j.ok) throw Error(j.error || "No se pudo generar la vista previa");
+          drawPreview(j);
+          if (!el("tplStatus").classList.contains("error") || tplDirty)
+            tplStatus(tplDirty ? "Plantilla válida" : el("tplStatus").textContent);
+        } catch (e) {
+          tplStatus(e.message, true);
+        }
+      }
+      function drawPreview(j) {
+        const box = el("tplPreview");
+        box.replaceChildren();
+        box.style.width = "calc(" + j.width + "ch + 20px)";
+        el("tplWidth").textContent =
+          j.width + " caracteres por línea (formato guardado)";
+        for (const line of j.lines) {
+          if (line.type === "feed") {
+            for (let i = 0; i < line.lines; i++) box.appendChild(document.createElement("div"));
+            continue;
+          }
+          const d = document.createElement("div");
+          d.style.textAlign = line.align || "left";
+          if (line.type === "text") {
+            d.textContent = line.text;
+            d.style.fontWeight = line.bold ? "bold" : "normal";
+            if (line.size > 1) d.className = "s" + line.size;
+          } else {
+            const code = document.createElement("span");
+            code.className = "tpl-code";
+            code.textContent = (line.type === "qr" ? "▣ QR · " : "▌▌▌ Código · ") + line.value;
+            d.appendChild(code);
+          }
+          box.appendChild(d);
+        }
+      }
+      async function saveTemplate() {
+        await action(async () => {
+          parseEditor("tplSource", "La plantilla");
+          const r = await fetch("/printer/template?name=" + encodeURIComponent(tplCurrent), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: el("tplSource").value,
+          });
+          const j = await r.json();
+          if (!r.ok || !j.ok) throw Error(j.error || "No se pudo guardar la plantilla");
+          tplDirty = false;
+          await loadTemplates(tplCurrent);
+          tplInfo();
+          tplStatus("Plantilla guardada");
+          notify("Plantilla \"" + tplCurrent + "\" guardada");
+        });
+      }
+      async function resetTemplate() {
+        const t = templates.find((x) => x.name === tplCurrent);
+        const question = t && !t.builtIn
+          ? "¿Eliminar la plantilla \"" + tplCurrent + "\"? No se puede deshacer."
+          : "¿Restaurar la plantilla original de \"" + tplCurrent + "\"? Se perderán tus cambios.";
+        if (!confirm(question)) return;
+        await action(async () => {
+          const r = await fetch("/printer/template?name=" + encodeURIComponent(tplCurrent), {
+            method: "POST",
+            body: "",
+          });
+          const j = await r.json();
+          if (!r.ok || !j.ok) throw Error(j.error || "No se pudo restaurar");
+          const deleted = j.deleted;
+          await loadTemplates(deleted ? "nota_venta" : tplCurrent);
+          await loadTemplate(true);
+          notify(deleted ? "Plantilla eliminada" : "Plantilla original restaurada");
+        });
+      }
+      function newTemplate() {
+        const name = (prompt(
+          "Nombre del nuevo tipo de ticket (minúsculas, números, _ o -).\n" +
+          "Tu sistema lo usará como ticketType. Se copia el diseño actual como punto de partida.",
+          "cotizacion") || "").trim().toLowerCase();
+        if (!name) return;
+        if (!/^[a-z0-9_-]{1,40}$/.test(name)) {
+          notify("Nombre inválido: usa letras minúsculas, números, _ o -", true);
+          return;
+        }
+        if (templates.some((t) => t.name === name)) {
+          notify("Ya existe una plantilla con ese nombre", true);
+          return;
+        }
+        const o = document.createElement("option");
+        o.value = name;
+        o.textContent = name + " · nueva";
+        el("tplName").appendChild(o);
+        el("tplName").value = name;
+        tplCurrent = name;
+        tplDirty = true;
+        tplInfo();
+        tplStatus("Edita la plantilla y pulsa Guardar plantilla");
+      }
+      async function printTemplateTest() {
+        await action(async () => {
+          await request("/printer", {
+            ticketType: tplCurrent,
+            template: parseEditor("tplSource", "La plantilla"),
+            data: parseEditor("tplData", "Los datos de ejemplo"),
+          });
+          notify("Prueba de la plantilla enviada a la impresora");
+        });
+      }
+      el("tplData").value = JSON.stringify(sampleData, null, 2);
+      el("tplSource").addEventListener("input", schedulePreview);
+      el("tplData").addEventListener("input", () => {
+        clearTimeout(tplTimer);
+        tplTimer = setTimeout(previewTemplate, 400);
+      });
+
       async function init() {
         try {
           await get("/health");
           el("service").textContent = "Servicio activo";
           await Promise.all([loadPrinters(), loadTicketConfig()]);
+          await loadTemplates("nota_venta");
+          await loadTemplate(true);
         } catch (e) {
           el("service").textContent = "Revisar conexión";
           notify(e.message, true);

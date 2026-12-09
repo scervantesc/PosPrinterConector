@@ -1,0 +1,67 @@
+{
+  "name": "factura",
+  "description": "Factura CFDI 4.0",
+  "blocks": [
+    { "type": "header", "value": "{{Empresa}}" },
+    { "type": "text", "value": "{{Razon_Social}}", "align": "center" },
+    { "type": "text", "value": "R.F.C: {{Rfc}}", "align": "center", "if": "Rfc" },
+    { "type": "text", "value": "{{Direccion}}", "align": "center" },
+    { "type": "text", "value": "Telefono: {{Telefono}}", "align": "center", "if": "Telefono" },
+    { "type": "text", "value": "Regimen Fiscal: {{Reg_Fiscal}}", "align": "center", "if": "Reg_Fiscal" },
+    { "type": "divider" },
+
+    { "type": "text", "value": "Cliente: {{Cliente.Nombre}}" },
+    { "type": "text", "value": "RFC: {{Cliente.Rfc}}" },
+    { "type": "text", "value": "Regimen Fiscal: {{Cliente.Reg_Fiscal}}" },
+    { "type": "text", "value": "CP: {{Cliente.CP}}" },
+    { "type": "divider" },
+
+    { "type": "text", "value": "Serie/Folio: {{Venta.Serie}}-{{Venta.Folio}}" },
+    { "type": "text", "value": "UUID: {{Venta.Folio Fiscal}}" },
+    { "type": "text", "value": "Fecha Emision: {{Venta.Fecha y hora de Emision ?? Venta.Fecha y hora de Emisión}}" },
+    { "type": "text", "value": "Fecha Certificacion: {{Venta.Fecha y hora de Certificacion ?? Venta.Fecha y hora de Certificación}}" },
+    { "type": "text", "value": "Moneda: {{Venta.Moneda}}" },
+    { "type": "text", "value": "Metodo de Pago: {{Venta.Metodo de Pago ?? Venta.Método de Pago}}" },
+    { "type": "text", "value": "Forma de Pago: {{Venta.Forma de Pago}}" },
+    { "type": "text", "value": "Uso CFDI: {{Venta.Uso CFDI}}" },
+    { "type": "feed", "lines": 1 },
+    { "type": "text", "value": "Cant, / Unidad / P. Unit / Importe" },
+    { "type": "divider" },
+
+    {
+      "type": "repeat",
+      "source": "Venta.Productos",
+      "blocks": [
+        { "type": "text", "value": "{{Cantidad ?? '1'}} x {{Nombre}}", "maxLines": 2 },
+        { "type": "text", "value": "Clave: {{Clave}}" },
+        { "type": "text", "value": "{{Importe ?? '0.00'}}", "align": "right" }
+      ]
+    },
+
+    { "type": "divider" },
+    { "type": "columns", "left": "Subtotal", "right": "{{Venta.Subtotal ?? '0.00'}}" },
+    { "type": "columns", "left": "Impuestos", "right": "{{Venta.Impuestos ?? '0.00'}}" },
+    { "type": "columns", "left": "Total", "right": "{{Venta.Total ?? '0.00'}}", "bold": true },
+    { "type": "divider" },
+    { "type": "text", "value": "{{Venta.CantLetra}}" },
+    { "type": "divider" },
+    { "type": "text", "value": "Sello Digital del CFDI:", "bold": true },
+    { "type": "text", "value": "{{Venta.Sello Digital del CFDI}}" },
+    { "type": "text", "value": "Sello del SAT:", "bold": true },
+    { "type": "text", "value": "{{Venta.Sello Digital del SAT}}" },
+    { "type": "text", "value": "Cadena Original del Complemento de Certificación Digital del SAT:", "bold": true },
+    { "type": "text", "value": "{{Venta.COCCSAT}}" },
+    { "type": "feed", "lines": 1 },
+
+    {
+      "type": "group",
+      "if": "Venta.Qr ?? Venta.QR",
+      "blocks": [
+        { "type": "text", "value": "Escanea QR para validar CFDI", "align": "center" },
+        { "type": "feed", "lines": 1 },
+        { "type": "qr", "value": "{{Venta.Qr ?? Venta.QR}}", "align": "center" },
+        { "type": "text", "value": "Este documento es una representación impresa de un CFDI 4.0" }
+      ]
+    }
+  ]
+}
