@@ -103,6 +103,22 @@ public class TicketTemplateTest {
         PrintingRegressionTest.check(print(Map.of("ticketType", "factura", "data", data)).contains("Serie/Folio: A-77\n"), "Plantilla factura");
         PrintingRegressionTest.check(print(Map.of("text", "Solo texto")).contains("Solo texto\n"), "Texto libre");
 
+        // Pagos en la nota de venta predeterminada; sin Pagos ni Recibido no aparecen esos renglones.
+        Map<String, Object> ventaPagos = new LinkedHashMap<>(venta);
+        ventaPagos.put("Pagos", List.of(Map.of("Forma", "Efectivo", "Importe", "150.00"),
+            Map.of("Forma", "Tarjeta de débito", "Importe", "50.00")));
+        ventaPagos.put("Recibido", "220.00");
+        ventaPagos.put("Cambio", "20.00");
+        String pagos = print(Map.of("ticketType", "nota_venta", "data", Map.of("Venta", ventaPagos)));
+        PrintingRegressionTest.check(pagos.contains("FORMA DE PAGO\n")
+            && pagos.contains("Efectivo" + " ".repeat(32 - 8 - 6) + "150.00\n")
+            // "é" se envia en Cp850 (0x82) y aqui se lee como ISO-8859-1.
+            && pagos.contains("Tarjeta de d\u0082bito" + " ".repeat(32 - 17 - 5) + "50.00\n")
+            && pagos.contains("Recibido" + " ".repeat(32 - 8 - 6) + "220.00\n")
+            && pagos.contains("Cambio" + " ".repeat(32 - 6 - 5) + "20.00\n"), "Pagos en nota de venta");
+        String sinPagos = print(Map.of("ticketType", "nota_venta", "data", data));
+        PrintingRegressionTest.check(!sinPagos.contains("FORMA DE PAGO") && !sinPagos.contains("Recibido"), "Sin pagos no se imprimen");
+
         // Endpoints: guardar, usar, tipo nuevo, restaurar y vista previa.
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/printer/templates", new Main.TicketTemplateListHandler());

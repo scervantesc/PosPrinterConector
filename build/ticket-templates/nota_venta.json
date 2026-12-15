@@ -32,6 +32,22 @@
     { "type": "columns", "left": "Descuento", "right": "{{Venta.Descuento ?? '0.00'}}" },
     { "type": "columns", "left": "Impuestos", "right": "{{Venta.Impuestos ?? '0.00'}}" },
     { "type": "columns", "left": "Total", "right": "{{Venta.Total ?? '0.00'}}", "bold": true },
+    {
+      "type": "group",
+      "if": "Venta.Pagos",
+      "blocks": [
+        { "type": "divider" },
+        { "type": "text", "value": "FORMA DE PAGO", "bold": true },
+        {
+          "type": "repeat",
+          "source": "Venta.Pagos",
+          "blocks": [
+            { "type": "columns", "left": "{{Forma}}", "right": "{{Importe ?? '0.00'}}" }
+          ]
+        }
+      ]
+    },
+    { "type": "columns", "left": "Recibido", "right": "{{Venta.Recibido}}", "if": "Venta.Recibido" },
     { "type": "columns", "left": "Cambio", "right": "{{Venta.Cambio ?? '0.00'}}" },
     { "type": "divider" },
     { "type": "text", "value": "{{Venta.CantLetra}}" },

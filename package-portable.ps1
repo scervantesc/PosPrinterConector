@@ -11,7 +11,7 @@ if ($jpackage -and (Test-Path -LiteralPath $jpackage)) {
     $inputDir = Join-Path $Destination 'jar-input'
     New-Item -ItemType Directory -Path $inputDir -Force | Out-Null
     Copy-Item -LiteralPath $jarPath -Destination $inputDir
-    & $jpackage --type app-image --name TicketPrinterServerUI --input $inputDir --main-jar TicketPrinterServer.jar --main-class Main --dest $Destination --app-version 1.2.0
+    & $jpackage --type app-image --name TicketPrinterServerUI --input $inputDir --main-jar TicketPrinterServer.jar --main-class Main --dest $Destination --app-version 1.3.0
     if ($LASTEXITCODE -ne 0) { throw 'Error generando ejecutable con jpackage.' }
 } else {
     # Reuse the existing jpackage launcher and compatible Java 26 runtime.
@@ -24,7 +24,7 @@ if ($jpackage -and (Test-Path -LiteralPath $jpackage)) {
     Copy-Item -LiteralPath $launcher -Destination $appDir
     Copy-Item -LiteralPath (Join-Path $template 'runtime') -Destination $appDir -Recurse
     Copy-Item -LiteralPath $jarPath -Destination (Join-Path $appDir 'app\TicketPrinterServer.jar')
-    $config = '[Application]', 'app.classpath=$APPDIR\TicketPrinterServer.jar', 'app.mainclass=Main', '', '[JavaOptions]', 'java-options=-Djpackage.app-version=1.2.0'
+    $config = '[Application]', 'app.classpath=$APPDIR\TicketPrinterServer.jar', 'app.mainclass=Main', '', '[JavaOptions]', 'java-options=-Djpackage.app-version=1.3.0'
     Set-Content -LiteralPath (Join-Path $appDir 'app\TicketPrinterServerUI.cfg') -Value $config -Encoding ASCII
 }
 Set-Content -LiteralPath (Join-Path $appDir 'LEEME.txt') -Encoding UTF8 -Value @(

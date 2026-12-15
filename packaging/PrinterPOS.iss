@@ -7,7 +7,7 @@
 [Setup]
 AppId={{E501A1E5-CC99-4B55-AE93-0F94BCD39068}
 AppName=PrinterPOS
-AppVersion=1.2.0
+AppVersion=1.3.0
 AppPublisher=PrinterPOS
 DefaultDirName={localappdata}\Programs\PrinterPOS
 DefaultGroupName=PrinterPOS
